@@ -1,20 +1,14 @@
-import io
 import os
 import re
 import ssl
-import time
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 import requests
 from requests.adapters import HTTPAdapter
 import urllib3
-from pypdf import PdfReader
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-FUSO_CE = ZoneInfo("America/Fortaleza")
 
 class SSLAdapter(HTTPAdapter):
     def init_poolmanager(self, *args, **kwargs):
@@ -35,22 +29,10 @@ def criar_sessao():
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/120.0.0.0 Safari/537.36"
         ),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "pt-BR,pt;q=0.9",
-        "Referer": "https://esaj.tjce.jus.br/cdje/index.do",
     })
     return session
-
-def get_com_tentativas(session, url, **kwargs):
-    ultimo_erro = None
-    for tentativa in range(1, 4):
-        try:
-            return session.get(url, timeout=90, verify=False, **kwargs)
-        except Exception as e:
-            ultimo_erro = e
-            print(f"Tentativa {tentativa} falhou: {e}")
-            time.sleep(5)
-    raise ultimo_erro
 
 def enviar_telegram(mensagem: str):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
@@ -60,84 +42,30 @@ def enviar_telegram(mensagem: str):
         timeout=30,
     )
 
-def eh_pdf(resp: requests.Response) -> bool:
-    ctype = resp.headers.get("Content-Type", "").lower()
-    return resp.status_code == 200 and ("pdf" in ctype or resp.content[:4] == b"%PDF")
-
-def baixar_pdf_dje(session: requests.Session, data_str: str) -> bytes | None:
-    # Monta a URL manualmente com "/" literal (sem codificar para %2F)
-    url = (
-        f"https://esaj.tjce.jus.br/cdje/downloadCaderno.do"
-        f"?dtDiario={data_str}&cdCaderno=1&tpDownload=D"
-    )
-    try:
-        resp = get_com_tentativas(session, url)
-        if eh_pdf(resp):
-            return resp.content
-    except Exception as e:
-        print(f"Erro ao baixar {data_str}: {e}")
-    return None
-
-def analisar_texto(texto: str):
-    blocos = re.split(r"(?=PORTARIA\s+N[º°]|ATO\s+N[º°])", texto, flags=re.IGNORECASE)
-    exoneracoes = []
-    aposentadorias = []
-
-    for bloco in blocos:
-        b_lower = bloco.lower()
-        tem_oj = "oficial de justiça" in b_lower or "oficiais de justiça" in b_lower
-        if not tem_oj:
-            continue
-
-        trecho = " ".join(bloco.split())[:350]
-        if "exoner" in b_lower:
-            exoneracoes.append(trecho)
-        if "aposent" in b_lower:
-            aposentadorias.append(trecho)
-
-    return exoneracoes, aposentadorias
-
 def main():
     session = criar_sessao()
+    url = "https://djea-con.tjce.jus.br/"
     try:
-        get_com_tentativas(session, "https://esaj.tjce.jus.br/cdje/index.do")
+        resp = session.get(url, timeout=60, verify=False)
     except Exception as e:
-        enviar_telegram(f"DJe/TJCE — Site fora do ar ou indisponível agora:\n{e}")
+        enviar_telegram(f"Erro ao acessar {url}:\n{e}")
         return
 
-    agora = datetime.now(FUSO_CE)
-    pdf_bytes = None
-    data_encontrada = None
+    html = resp.text
+    # Procura links de PDF, API, downloads ou scripts
+    links = sorted(set(re.findall(r'href="([^"]*(?:pdf|download|edicao|diario)[^"]*)"', html, flags=re.I)))
+    scripts = sorted(set(re.findall(r'<script[^>]*src="([^"]+)"', html, flags=re.I)))
+    urls_api = sorted(set(re.findall(r'https?://[^\s"\'<>]+tjce\.jus\.br[^\s"\'<>]*', html, flags=re.I)))
 
-    for dias_atras in range(0, 5):
-        data_teste = (agora - timedelta(days=dias_atras)).strftime("%d/%m/%Y")
-        conteudo = baixar_pdf_dje(session, data_teste)
-        if conteudo:
-            pdf_bytes = conteudo
-            data_encontrada = data_teste
-            break
+    # Extrai o texto visível inicial (caso não seja um app JS vazio)
+    texto_limpo = " ".join(re.sub(r"<(script|style)[^>]*>.*?</\1>|<[^>]+>", " ", html, flags=re.S | re.I).split())[:350]
 
-    if not pdf_bytes:
-        enviar_telegram(
-            f"DJe/TJCE — Não encontrei o Caderno 1 (Administrativo) dos últimos 5 dias "
-            f"a partir de {agora.strftime('%d/%m/%Y')}."
-        )
-        return
-
-    reader = PdfReader(io.BytesIO(pdf_bytes))
-    texto_completo = "\n".join(page.extract_text() or "" for page in reader.pages)
-
-    exoneracoes, aposentadorias = analisar_texto(texto_completo)
-
-    msg = f"DJe/TJCE — {data_encontrada}\n"
-    msg += f"Caderno 1 (Administrativo) | {len(reader.pages)} páginas\n\n"
-    msg += f"• Exonerações de OJ: {len(exoneracoes)}\n"
-    msg += f"• Aposentadorias de OJ: {len(aposentadorias)}\n"
-
-    if exoneracoes:
-        msg += "\nDetalhes (Exonerações):\n" + "\n\n".join(f"- {t}..." for t in exoneracoes[:5])
-    if aposentadorias:
-        msg += "\nDetalhes (Aposentadorias):\n" + "\n\n".join(f"- {t}..." for t in aposentadorias[:5])
+    msg = f"Diagnóstico {url}\n"
+    msg += f"Status: {resp.status_code} | Tamanho HTML: {len(html)} bytes\n\n"
+    msg += f"Texto inicial:\n{texto_limpo or '(página vazia / carregada via JavaScript)'}\n\n"
+    msg += "Links encontrados:\n" + ("\n".join(links[:10]) if links else "(nenhum)") + "\n\n"
+    msg += "Scripts (.js):\n" + ("\n".join(scripts[:8]) if scripts else "(nenhum)") + "\n\n"
+    msg += "URLs TJCE no código:\n" + ("\n".join(urls_api[:8]) if urls_api else "(nenhuma)")
 
     enviar_telegram(msg[:3800])
 
