@@ -44,28 +44,28 @@ def enviar_telegram(mensagem: str):
 
 def main():
     session = criar_sessao()
-    url = "https://djea-con.tjce.jus.br/"
-    try:
-        resp = session.get(url, timeout=60, verify=False)
-    except Exception as e:
-        enviar_telegram(f"Erro ao acessar {url}:\n{e}")
-        return
-
+    resp = session.get("https://djea-con.tjce.jus.br/", timeout=60, verify=False)
     html = resp.text
-    # Procura links de PDF, API, downloads ou scripts
-    links = sorted(set(re.findall(r'href="([^"]*(?:pdf|download|edicao|diario)[^"]*)"', html, flags=re.I)))
-    scripts = sorted(set(re.findall(r'<script[^>]*src="([^"]+)"', html, flags=re.I)))
-    urls_api = sorted(set(re.findall(r'https?://[^\s"\'<>]+tjce\.jus\.br[^\s"\'<>]*', html, flags=re.I)))
 
-    # Extrai o texto visível inicial (caso não seja um app JS vazio)
-    texto_limpo = " ".join(re.sub(r"<(script|style)[^>]*>.*?</\1>|<[^>]+>", " ", html, flags=re.S | re.I).split())[:350]
+    forms = re.findall(r"<form([^>]*)>(.*?)</form>", html, flags=re.S | re.I)
+    msg = f"Formulários encontrados: {len(forms)}\n\n"
 
-    msg = f"Diagnóstico {url}\n"
-    msg += f"Status: {resp.status_code} | Tamanho HTML: {len(html)} bytes\n\n"
-    msg += f"Texto inicial:\n{texto_limpo or '(página vazia / carregada via JavaScript)'}\n\n"
-    msg += "Links encontrados:\n" + ("\n".join(links[:10]) if links else "(nenhum)") + "\n\n"
-    msg += "Scripts (.js):\n" + ("\n".join(scripts[:8]) if scripts else "(nenhum)") + "\n\n"
-    msg += "URLs TJCE no código:\n" + ("\n".join(urls_api[:8]) if urls_api else "(nenhuma)")
+    for i, (attrs, corpo) in enumerate(forms[:2], start=1):
+        action = re.search(r'action="([^"]*)"', attrs, flags=re.I)
+        method = re.search(r'method="([^"]*)"', attrs, flags=re.I)
+        msg += f"--- Form {i} ---\n"
+        msg += f"action: {action.group(1) if action else '(vazio)'}\n"
+        msg += f"method: {method.group(1) if method else '(vazio)'}\n"
+
+        inputs = re.findall(r'<(?:input|select)[^>]*name="([^"]+)"[^>]*>', corpo, flags=re.I)
+        # remove duplicados mantendo ordem
+        unicos = list(dict.fromkeys(inputs))
+        msg += "campos:\n" + "\n".join(unicos[:25]) + "\n\n"
+
+    # Pega também os links do menu superior (ex.: edições/diários completos)
+    nav_links = sorted(set(re.findall(r'href="(/[^"]*)"', html, flags=re.I)))
+    nav_filtrados = [l for l in nav_links if not l.startswith(("/assets", "/packs"))]
+    msg += "Links internos:\n" + ("\n".join(nav_filtrados[:15]) if nav_filtrados else "(nenhum)")
 
     enviar_telegram(msg[:3800])
 
