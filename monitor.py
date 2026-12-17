@@ -37,10 +37,6 @@ def criar_sessao():
     })
     return session
 
-def limpar_html(texto: str) -> str:
-    sem_tags = re.sub(r"<[^>]+>", " ", texto)
-    return " ".join(sem_tags.split())[:220]
-
 def enviar_telegram(mensagem: str):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     requests.post(
@@ -49,92 +45,26 @@ def enviar_telegram(mensagem: str):
         timeout=30,
     )
 
-def baixar_pdf_dje(data_str: str) -> tuple[bytes | None, str]:
-    session = criar_sessao()
-    try:
-        session.get("https://esaj.tjce.jus.br/cdje/index.do", timeout=30, verify=False)
-    except Exception:
-        pass
-
-    diagnostico = []
-    # Testa cdCaderno=1, 2, 3, 4
-    for cd in ["1", "2", "3", "4"]:
-        url = (
-            "https://esaj.tjce.jus.br/cdje/downloadCaderno.do"
-            f"?dtDiario={data_str}&cdCaderno={cd}&tpDownload=D"
-        )
-        try:
-            resp = session.get(
-                url,
-                timeout=60,
-                verify=False,
-                headers={"Referer": "https://esaj.tjce.jus.br/cdje/index.do"},
-            )
-            ctype = resp.headers.get("Content-Type", "")
-            if resp.status_code == 200 and (
-                "pdf" in ctype.lower() or resp.content[:4] == b"%PDF"
-            ):
-                return resp.content, f"ok (data={data_str}, caderno={cd})"
-
-            texto_limpo = limpar_html(resp.text)
-            diagnostico.append(f"cd={cd}: {texto_limpo}")
-        except Exception as e:
-            diagnostico.append(f"cd={cd} erro: {e}")
-
-    return None, "\n".join(diagnostico)
-
-def analisar_texto(texto: str):
-    blocos = re.split(r"(?=PORTARIA\s+N[º°])", texto, flags=re.IGNORECASE)
-    exoneracoes = []
-    aposentadorias = []
-
-    for bloco in blocos:
-        b_lower = bloco.lower()
-        tem_oj = "oficial de justiça" in b_lower or "oficiais de justiça" in b_lower
-        if not tem_oj:
-            continue
-
-        trecho = " ".join(bloco.split())[:350]
-        if "exoner" in b_lower:
-            exoneracoes.append(trecho)
-        if "aposent" in b_lower:
-            aposentadorias.append(trecho)
-
-    return exoneracoes, aposentadorias
-
 def main():
-    hoje = datetime.now().strftime("%d/%m/%Y")
-    pdf_bytes, status = baixar_pdf_dje(hoje)
+    session = criar_sessao()
+    resp = session.get("https://esaj.tjce.jus.br/cdje/index.do", timeout=30, verify=False)
+    html = resp.text
 
-    # Se não achou hoje, tenta o dia anterior só para diagnóstico
-    if not pdf_bytes:
-        ontem = (datetime.now() - timedelta(days=1)).strftime("%d/%m/%Y")
-        pdf_ontem, status_ontem = baixar_pdf_dje(ontem)
-        if pdf_ontem:
-            pdf_bytes = pdf_ontem
-            status = status_ontem
-            hoje = ontem
-        else:
-            msg = f"DJe/TJCE — Não achei PDF em {hoje} nem {ontem}.\n\nHoje:\n{status}"
-            enviar_telegram(msg[:3800])
-            return
+    # Procura todas as opções de caderno (<option value="...">...</option>)
+    opcoes = re.findall(r'<option[^>]*value="([^"]*)"[^>]*>(.*?)</option>', html, flags=re.S | re.I)
+    opcoes_limpas = [f"{v} = {' '.join(t.split())}" for v, t in opcoes if v.strip()]
 
-    reader = PdfReader(io.BytesIO(pdf_bytes))
-    texto_completo = "\n".join(page.extract_text() or "" for page in reader.pages)
+    # Procura links/endpoints que mencionem "download" ou "caderno"
+    endpoints = sorted(set(re.findall(r'[\w/]*?(?:download|Caderno|caderno)[\w.?=&-]*', html)))
 
-    exoneracoes, aposentadorias = analisar_texto(texto_completo)
+    msg = "Diagnóstico da página do DJe/TJCE:\n\n"
+    msg += f"Status: {resp.status_code}\n\n"
+    msg += "Opções encontradas no menu:\n"
+    msg += "\n".join(opcoes_limpas[:15]) if opcoes_limpas else "(nenhuma option encontrada)"
+    msg += "\n\nLinks/endpoints encontrados:\n"
+    msg += "\n".join(endpoints[:20]) if endpoints else "(nenhum endpoint encontrado)"
 
-    msg = f"DJe/TJCE — {hoje}\n"
-    msg += f"Fonte: {status} | {len(reader.pages)} páginas\n\n"
-    msg += f"• Exonerações de OJ: {len(exoneracoes)}\n"
-    msg += f"• Aposentadorias de OJ: {len(aposentadorias)}\n"
-
-    if exoneracoes:
-        msg += "\nDetalhes (Exonerações):\n" + "\n\n".join(f"- {t}..." for t in exoneracoes[:5])
-    if aposentadorias:
-        msg += "\nDetalhes (Aposentadorias):\n" + "\n\n".join(f"- {t}..." for t in aposentadorias[:5])
-
-    enviar_telegram(msg)
+    enviar_telegram(msg[:3800])
 
 if __name__ == "__main__":
     main()
