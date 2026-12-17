@@ -1,56 +1,16 @@
 import os
 import re
-import ssl
-import time
+import subprocess
 from datetime import datetime, timedelta
 from html import unescape
+from urllib.parse import urlencode
 from zoneinfo import ZoneInfo
 import requests
-from requests.adapters import HTTPAdapter
-import urllib3
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 FUSO_CE = ZoneInfo("America/Fortaleza")
 BASE_URL = "https://djea-con.tjce.jus.br"
-
-class SSLAdapter(HTTPAdapter):
-    def init_poolmanager(self, *args, **kwargs):
-        ctx = ssl.create_default_context()
-        ctx.check_hostname = False
-        ctx.verify_mode = ssl.CERT_NONE
-        ctx.set_ciphers("DEFAULT:@SECLEVEL=1")
-        ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
-        kwargs["ssl_context"] = ctx
-        return super().init_poolmanager(*args, **kwargs)
-
-def criar_sessao():
-    session = requests.Session()
-    session.mount("https://", SSLAdapter())
-    session.headers.update({
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/120.0.0.0 Safari/537.36"
-        ),
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-        "Accept-Language": "pt-BR,pt;q=0.9",
-        "Referer": f"{BASE_URL}/",
-    })
-    return session
-
-def get_com_tentativas(session, url, **kwargs):
-    ultimo_erro = None
-    for tentativa in range(1, 4):
-        try:
-            return session.get(url, timeout=60, verify=False, **kwargs)
-        except Exception as e:
-            ultimo_erro = e
-            print(f"Tentativa {tentativa} falhou: {e}")
-            time.sleep(5)
-    raise ultimo_erro
 
 def enviar_telegram(mensagem: str):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
@@ -65,17 +25,31 @@ def limpar_html(html: str) -> str:
     texto = re.sub(r"<[^>]+>", " ", texto)
     return " ".join(unescape(texto).split())
 
-def buscar_materias(session, termo: str, data_inicio: str, data_fim: str) -> list[str]:
-    params = {
+def baixar_via_curl(url: str) -> str:
+    comando = [
+        "curl", "-sS", "-k", "-L",
+        "--max-time", "35",
+        "--retry", "2",
+        "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "-H", "Accept-Language: pt-BR,pt;q=0.9",
+        "-e", f"{BASE_URL}/",
+        url,
+    ]
+    res = subprocess.run(comando, capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(res.stderr.strip() or f"curl saiu com código {res.returncode}")
+    return res.stdout
+
+def buscar_materias(termo: str, data_inicio: str, data_fim: str) -> list[str]:
+    params = urlencode({
         "q[termo_materia]": termo,
         "q[mate_dat_data_disponibilizacao_gteq]": data_inicio,
         "q[mate_dat_data_disponibilizacao_lteq]": data_fim,
         "q[sorts]": "mate_dat_data_disponibilizacao desc",
-    }
-    resp = get_com_tentativas(session, f"{BASE_URL}/materias", params=params)
-    html = resp.text
+    })
+    url = f"{BASE_URL}/materias?{params}"
+    html = baixar_via_curl(url)
 
-    # Tenta separar os cards/blocos de cada matéria encontrada
     blocos = re.split(
         r'(?=<div[^>]+class="[^"]*(?:card|materia|resultado|item)[^"]*")',
         html,
@@ -90,7 +64,6 @@ def buscar_materias(session, termo: str, data_inicio: str, data_fim: str) -> lis
         texto = limpar_html(bloco)
         t_lower = texto.lower()
         if "oficial de justiça" in t_lower or "oficiais de justiça" in t_lower:
-            # Ignora o cabeçalho/formulário da própria página
             if "onde pesquisar o termo" in t_lower and len(texto) > 1500:
                 continue
             chave = texto[:120]
@@ -113,22 +86,19 @@ def classificar_materias(materias: list[str]):
     return exoneracoes, aposentadorias
 
 def main():
-    session = criar_sessao()
     agora = datetime.now(FUSO_CE)
     hoje_str = agora.strftime("%Y-%m-%d")
     sete_dias_str = (agora - timedelta(days=7)).strftime("%Y-%m-%d")
 
     try:
-        # 1) Busca no dia de hoje
         periodo = agora.strftime("%d/%m/%Y")
-        materias = buscar_materias(session, "oficial de justiça", hoje_str, hoje_str)
+        materias = buscar_materias("oficial de justiça", hoje_str, hoje_str)
 
-        # 2) Se hoje não tiver nada, consulta os últimos 7 dias para confirmar
         if not materias:
             periodo = f"{(agora - timedelta(days=7)).strftime('%d/%m/%Y')} a {agora.strftime('%d/%m/%Y')}"
-            materias = buscar_materias(session, "oficial de justiça", sete_dias_str, hoje_str)
+            materias = buscar_materias("oficial de justiça", sete_dias_str, hoje_str)
     except Exception as e:
-        enviar_telegram(f"DJEA/TJCE — Erro ao consultar o portal:\n{e}")
+        enviar_telegram(f"DJEA/TJCE (via curl) — Erro ao conectar:\n{e}")
         return
 
     exoneracoes, aposentadorias = classificar_materias(materias)
