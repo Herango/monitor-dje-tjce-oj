@@ -32,7 +32,9 @@ def criar_sessao():
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/120.0.0.0 Safari/537.36"
-        )
+        ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8",
+        "Accept-Language": "pt-BR,pt;q=0.9",
     })
     return session
 
@@ -46,18 +48,41 @@ def enviar_telegram(mensagem: str):
 
 def baixar_pdf_dje(data_str: str) -> tuple[bytes | None, str]:
     session = criar_sessao()
-    url = (
-        "https://esaj.tjce.jus.br/cdje/downloadCaderno.do"
-        f"?dtDiario={data_str}&cdCaderno=1"
-    )
+    # 1) Acessa a página inicial do DJe para capturar cookies de sessão
     try:
-        resp = session.get(url, timeout=60, verify=False)
-        ctype = resp.headers.get("Content-Type", "")
-        if resp.status_code == 200 and "pdf" in ctype.lower():
-            return resp.content, "ok"
-        return None, f"Status {resp.status_code} | Tipo: {ctype}"
-    except Exception as e:
-        return None, str(e)
+        session.get("https://esaj.tjce.jus.br/cdje/index.do", timeout=30, verify=False)
+    except Exception:
+        pass
+
+    # 2) Testa os códigos mais comuns do e-SAJ para o Caderno Administrativo
+    cadernos_teste = ["1", "2", "3", "4", "11", "12"]
+    ultimo_detalhe = ""
+
+    for cd in cadernos_teste:
+        url = (
+            "https://esaj.tjce.jus.br/cdje/downloadCaderno.do"
+            f"?dtDiario={data_str}&cdCaderno={cd}&tpDownload=D"
+        )
+        try:
+            resp = session.get(
+                url,
+                timeout=60,
+                verify=False,
+                headers={"Referer": "https://esaj.tjce.jus.br/cdje/index.do"},
+            )
+            ctype = resp.headers.get("Content-Type", "")
+            # Verifica tanto o Content-Type quanto os primeiros bytes do PDF (%PDF)
+            if resp.status_code == 200 and (
+                "pdf" in ctype.lower() or resp.content[:4] == b"%PDF"
+            ):
+                return resp.content, f"ok (caderno={cd})"
+
+            trecho_html = " ".join(resp.text.split())[:160]
+            ultimo_detalhe = f"cd={cd} | Status {resp.status_code} | {ctype} | {trecho_html}"
+        except Exception as e:
+            ultimo_detalhe = str(e)
+
+    return None, ultimo_detalhe
 
 def analisar_texto(texto: str):
     blocos = re.split(r"(?=PORTARIA\s+N[º°])", texto, flags=re.IGNORECASE)
@@ -84,7 +109,9 @@ def main():
 
     if not pdf_bytes:
         print(f"Não foi possível baixar o PDF de {hoje}: {status}")
-        enviar_telegram(f"*DJe/TJCE — {hoje}*\nNão encontrei o PDF hoje.\nDetalhe técnico: `{status}`")
+        enviar_telegram(
+            f"*DJe/TJCE — {hoje}*\nNão encontrei o PDF hoje.\nDetalhe técnico: `{status}`"
+        )
         return
 
     reader = PdfReader(io.BytesIO(pdf_bytes))
@@ -92,7 +119,8 @@ def main():
 
     exoneracoes, aposentadorias = analisar_texto(texto_completo)
 
-    msg = f"*DJe/TJCE — {hoje}*\n\n"
+    msg = f"*DJe/TJCE — {hoje}*\n"
+    msg += f"_Fonte: {status} | {len(reader.pages)} páginas_\n\n"
     msg += f"• *Exonerações de OJ:* {len(exoneracoes)}\n"
     msg += f"• *Aposentadorias de OJ:* {len(aposentadorias)}\n"
 
