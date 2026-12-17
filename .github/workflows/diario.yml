@@ -2,8 +2,8 @@ name: Monitor DJe TJCE
 
 on:
   schedule:
-    # Roda de segunda a sexta às 20:00 no horário de Brasília (23:00 UTC)
-    - cron: '0 23 * * 1-5'
+    # Roda de segunda a sexta às 20:17 no horário de Fortaleza (23:17 UTC)
+    - cron: '17 23 * * 1-5'
   workflow_dispatch:
 
 jobs:
