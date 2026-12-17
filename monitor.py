@@ -2,7 +2,7 @@ import io
 import os
 import re
 import ssl
-from datetime import datetime
+from datetime import datetime, timedelta
 import requests
 from requests.adapters import HTTPAdapter
 import urllib3
@@ -14,7 +14,6 @@ TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
 
 class SSLAdapter(HTTPAdapter):
-    """Permite conexão com servidores governamentais que usam TLS/ciphers antigos."""
     def init_poolmanager(self, *args, **kwargs):
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
@@ -38,27 +37,28 @@ def criar_sessao():
     })
     return session
 
+def limpar_html(texto: str) -> str:
+    sem_tags = re.sub(r"<[^>]+>", " ", texto)
+    return " ".join(sem_tags.split())[:220]
+
 def enviar_telegram(mensagem: str):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     requests.post(
         url,
-        json={"chat_id": TELEGRAM_CHAT_ID, "text": mensagem, "parse_mode": "Markdown"},
+        json={"chat_id": TELEGRAM_CHAT_ID, "text": mensagem},
         timeout=30,
     )
 
 def baixar_pdf_dje(data_str: str) -> tuple[bytes | None, str]:
     session = criar_sessao()
-    # 1) Acessa a página inicial do DJe para capturar cookies de sessão
     try:
         session.get("https://esaj.tjce.jus.br/cdje/index.do", timeout=30, verify=False)
     except Exception:
         pass
 
-    # 2) Testa os códigos mais comuns do e-SAJ para o Caderno Administrativo
-    cadernos_teste = ["1", "2", "3", "4", "11", "12"]
-    ultimo_detalhe = ""
-
-    for cd in cadernos_teste:
+    diagnostico = []
+    # Testa cdCaderno=1, 2, 3, 4
+    for cd in ["1", "2", "3", "4"]:
         url = (
             "https://esaj.tjce.jus.br/cdje/downloadCaderno.do"
             f"?dtDiario={data_str}&cdCaderno={cd}&tpDownload=D"
@@ -71,18 +71,17 @@ def baixar_pdf_dje(data_str: str) -> tuple[bytes | None, str]:
                 headers={"Referer": "https://esaj.tjce.jus.br/cdje/index.do"},
             )
             ctype = resp.headers.get("Content-Type", "")
-            # Verifica tanto o Content-Type quanto os primeiros bytes do PDF (%PDF)
             if resp.status_code == 200 and (
                 "pdf" in ctype.lower() or resp.content[:4] == b"%PDF"
             ):
-                return resp.content, f"ok (caderno={cd})"
+                return resp.content, f"ok (data={data_str}, caderno={cd})"
 
-            trecho_html = " ".join(resp.text.split())[:160]
-            ultimo_detalhe = f"cd={cd} | Status {resp.status_code} | {ctype} | {trecho_html}"
+            texto_limpo = limpar_html(resp.text)
+            diagnostico.append(f"cd={cd}: {texto_limpo}")
         except Exception as e:
-            ultimo_detalhe = str(e)
+            diagnostico.append(f"cd={cd} erro: {e}")
 
-    return None, ultimo_detalhe
+    return None, "\n".join(diagnostico)
 
 def analisar_texto(texto: str):
     blocos = re.split(r"(?=PORTARIA\s+N[º°])", texto, flags=re.IGNORECASE)
@@ -107,27 +106,33 @@ def main():
     hoje = datetime.now().strftime("%d/%m/%Y")
     pdf_bytes, status = baixar_pdf_dje(hoje)
 
+    # Se não achou hoje, tenta o dia anterior só para diagnóstico
     if not pdf_bytes:
-        print(f"Não foi possível baixar o PDF de {hoje}: {status}")
-        enviar_telegram(
-            f"*DJe/TJCE — {hoje}*\nNão encontrei o PDF hoje.\nDetalhe técnico: `{status}`"
-        )
-        return
+        ontem = (datetime.now() - timedelta(days=1)).strftime("%d/%m/%Y")
+        pdf_ontem, status_ontem = baixar_pdf_dje(ontem)
+        if pdf_ontem:
+            pdf_bytes = pdf_ontem
+            status = status_ontem
+            hoje = ontem
+        else:
+            msg = f"DJe/TJCE — Não achei PDF em {hoje} nem {ontem}.\n\nHoje:\n{status}"
+            enviar_telegram(msg[:3800])
+            return
 
     reader = PdfReader(io.BytesIO(pdf_bytes))
     texto_completo = "\n".join(page.extract_text() or "" for page in reader.pages)
 
     exoneracoes, aposentadorias = analisar_texto(texto_completo)
 
-    msg = f"*DJe/TJCE — {hoje}*\n"
-    msg += f"_Fonte: {status} | {len(reader.pages)} páginas_\n\n"
-    msg += f"• *Exonerações de OJ:* {len(exoneracoes)}\n"
-    msg += f"• *Aposentadorias de OJ:* {len(aposentadorias)}\n"
+    msg = f"DJe/TJCE — {hoje}\n"
+    msg += f"Fonte: {status} | {len(reader.pages)} páginas\n\n"
+    msg += f"• Exonerações de OJ: {len(exoneracoes)}\n"
+    msg += f"• Aposentadorias de OJ: {len(aposentadorias)}\n"
 
     if exoneracoes:
-        msg += "\n*Detalhes (Exonerações):*\n" + "\n\n".join(f"- {t}..." for t in exoneracoes[:5])
+        msg += "\nDetalhes (Exonerações):\n" + "\n\n".join(f"- {t}..." for t in exoneracoes[:5])
     if aposentadorias:
-        msg += "\n\n*Detalhes (Aposentadorias):*\n" + "\n\n".join(f"- {t}..." for t in aposentadorias[:5])
+        msg += "\nDetalhes (Aposentadorias):\n" + "\n\n".join(f"- {t}..." for t in aposentadorias[:5])
 
     enviar_telegram(msg)
 
