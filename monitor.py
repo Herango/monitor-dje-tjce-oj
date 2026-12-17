@@ -57,7 +57,6 @@ def buscar_materias(data_ddmmyyyy: str) -> tuple[list[str], int]:
     url = f"{BASE_URL}/materias?{params}"
     html = baixar_via_curl(url)
 
-    # Separa pelos blocos de resultado (cards/linhas de tabela)
     blocos = re.split(
         r'(?=<div[^>]+class="[^"]*(?:card|materia|resultado|item|panel)[^"]*"|<tr[^>]*>)',
         html,
@@ -72,7 +71,6 @@ def buscar_materias(data_ddmmyyyy: str) -> tuple[list[str], int]:
         texto = limpar_html(bloco)
         t_lower = texto.lower()
         if "oficial de justiça" in t_lower or "oficiais de justiça" in t_lower:
-            # Ignora o cabeçalho/formulário da própria página
             if "onde pesquisar o termo" in t_lower:
                 continue
             chave = texto[:120]
@@ -82,17 +80,21 @@ def buscar_materias(data_ddmmyyyy: str) -> tuple[list[str], int]:
 
     return resultados, len(html)
 
-def classificar_materias(materias: list[str]):
-    exoneracoes = []
-    aposentadorias = []
+def classificar_materias(materias: list[str]) -> dict[str, list[str]]:
+    categorias = {
+        "Exonerações": (r"exoner", []),
+        "Aposentadorias": (r"aposent", []),
+        "Vacâncias": (r"vac[âa]nc", []),
+        "Nomeações": (r"nomea[çc]|nomear|nomeio", []),
+        "Remoções": (r"remo[çc]|remover", []),
+    }
     for texto in materias:
         t_lower = texto.lower()
         trecho = texto[:350]
-        if "exoner" in t_lower:
-            exoneracoes.append(trecho)
-        if "aposent" in t_lower:
-            aposentadorias.append(trecho)
-    return exoneracoes, aposentadorias
+        for padrao, lista in categorias.values():
+            if re.search(padrao, t_lower):
+                lista.append(trecho)
+    return {nome: lista for nome, (_, lista) in categorias.items()}
 
 def main():
     agora = datetime.now(FUSO_CE)
@@ -110,18 +112,17 @@ def main():
         enviar_telegram(f"DJEA/TJCE — Erro ao consultar o portal:\n{e}")
         return
 
-    exoneracoes, aposentadorias = classificar_materias(materias)
+    achados = classificar_materias(materias)
 
     msg = f"DJEA/TJCE — Diário de {data_buscada}\n"
     msg += f"(HTML lido: {tamanho_html} bytes)\n\n"
     msg += f"• Matérias citando OJ: {len(materias)}\n"
-    msg += f"• Exonerações de OJ: {len(exoneracoes)}\n"
-    msg += f"• Aposentadorias de OJ: {len(aposentadorias)}\n"
+    for nome, lista in achados.items():
+        msg += f"• {nome} de OJ: {len(lista)}\n"
 
-    if exoneracoes:
-        msg += "\nDetalhes (Exonerações):\n" + "\n\n".join(f"- {t}..." for t in exoneracoes[:4])
-    if aposentadorias:
-        msg += "\n\nDetalhes (Aposentadorias):\n" + "\n\n".join(f"- {t}..." for t in aposentadorias[:4])
+    for nome, lista in achados.items():
+        if lista:
+            msg += f"\nDetalhes ({nome}):\n" + "\n\n".join(f"- {t}..." for t in lista[:3])
 
     if not materias:
         msg += "\nNenhuma matéria com 'Oficial de Justiça' encontrada nessa data."
