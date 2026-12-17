@@ -1,6 +1,7 @@
 import os
 import re
 import ssl
+import time
 import requests
 from requests.adapters import HTTPAdapter
 import urllib3
@@ -35,6 +36,17 @@ def criar_sessao():
     })
     return session
 
+def get_com_tentativas(session, url, **kwargs):
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        try:
+            return session.get(url, timeout=90, verify=False, **kwargs)
+        except Exception as e:
+            ultimo_erro = e
+            print(f"Tentativa {tentativa} falhou: {e}")
+            time.sleep(5)
+    raise ultimo_erro
+
 def enviar_telegram(mensagem: str):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     requests.post(
@@ -48,22 +60,23 @@ def limpar_html(texto: str) -> str:
 
 def main():
     session = criar_sessao()
-    r_idx = session.get("https://esaj.tjce.jus.br/cdje/index.do", timeout=30, verify=False)
-    html = r_idx.text
+    try:
+        r_idx = get_com_tentativas(session, "https://esaj.tjce.jus.br/cdje/index.do")
+    except Exception as e:
+        enviar_telegram(f"TJCE fora do ar ou bloqueando o IP do GitHub agora:\n{e}")
+        return
 
-    # Pega o trecho exato onde o site monta o link downloadCaderno.do
+    html = r_idx.text
     trechos = []
     for m in re.finditer(r"downloadCaderno\.do", html):
         ini = max(0, m.start() - 120)
         fim = min(len(html), m.end() + 260)
         trechos.append(" ".join(html[ini:fim].split()))
 
-    # Testa o dia 16/12/2026 com allow_redirects=False para ver se há redirecionamento
-    r_dl = session.get(
+    r_dl = get_com_tentativas(
+        session,
         "https://esaj.tjce.jus.br/cdje/downloadCaderno.do",
         params={"dtDiario": "16/12/2026", "cdCaderno": "1", "tpDownload": "D"},
-        timeout=30,
-        verify=False,
         allow_redirects=False,
     )
 
