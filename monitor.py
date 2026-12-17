@@ -1,19 +1,14 @@
-import io
 import os
 import re
 import ssl
-from datetime import datetime, timedelta
-from zoneinfo import ZoneInfo
 import requests
 from requests.adapters import HTTPAdapter
 import urllib3
-from pypdf import PdfReader
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 TELEGRAM_TOKEN = os.environ["TELEGRAM_TOKEN"]
 TELEGRAM_CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
-FUSO_CE = ZoneInfo("America/Fortaleza")
 
 class SSLAdapter(HTTPAdapter):
     def init_poolmanager(self, *args, **kwargs):
@@ -48,96 +43,37 @@ def enviar_telegram(mensagem: str):
         timeout=30,
     )
 
-def eh_pdf(resp: requests.Response) -> bool:
-    ctype = resp.headers.get("Content-Type", "").lower()
-    return resp.status_code == 200 and ("pdf" in ctype or resp.content[:4] == b"%PDF")
-
-def baixar_pdf_dje(session: requests.Session, data_str: str) -> bytes | None:
-    base_url = "https://esaj.tjce.jus.br/cdje/downloadCaderno.do"
-    params_base = {"dtDiario": data_str, "cdCaderno": "1"}
-
-    tentativas = [
-        ("GET", {**params_base, "tpDownload": "D"}),
-        ("GET", params_base),
-        ("POST", {**params_base, "tpDownload": "D"}),
-        ("POST", params_base),
-    ]
-
-    for metodo, dados in tentativas:
-        try:
-            if metodo == "GET":
-                resp = session.get(base_url, params=dados, timeout=60, verify=False)
-            else:
-                resp = session.post(base_url, data=dados, timeout=60, verify=False)
-            if eh_pdf(resp):
-                return resp.content
-        except Exception:
-            continue
-
-    return None
-
-def analisar_texto(texto: str):
-    # Divide por portarias ou blocos de atos administrativos
-    blocos = re.split(r"(?=PORTARIA\s+N[º°]|ATO\s+N[º°])", texto, flags=re.IGNORECASE)
-    exoneracoes = []
-    aposentadorias = []
-
-    for bloco in blocos:
-        b_lower = bloco.lower()
-        tem_oj = "oficial de justiça" in b_lower or "oficiais de justiça" in b_lower
-        if not tem_oj:
-            continue
-
-        trecho = " ".join(bloco.split())[:350]
-        if "exoner" in b_lower:
-            exoneracoes.append(trecho)
-        if "aposent" in b_lower:
-            aposentadorias.append(trecho)
-
-    return exoneracoes, aposentadorias
+def limpar_html(texto: str) -> str:
+    return " ".join(re.sub(r"<[^>]+>", " ", texto).split())[:200]
 
 def main():
     session = criar_sessao()
-    # Abre a página inicial para garantir os cookies de sessão
-    try:
-        session.get("https://esaj.tjce.jus.br/cdje/index.do", timeout=30, verify=False)
-    except Exception:
-        pass
+    r_idx = session.get("https://esaj.tjce.jus.br/cdje/index.do", timeout=30, verify=False)
+    html = r_idx.text
 
-    agora = datetime.now(FUSO_CE)
-    pdf_bytes = None
-    data_encontrada = None
+    # Pega o trecho exato onde o site monta o link downloadCaderno.do
+    trechos = []
+    for m in re.finditer(r"downloadCaderno\.do", html):
+        ini = max(0, m.start() - 120)
+        fim = min(len(html), m.end() + 260)
+        trechos.append(" ".join(html[ini:fim].split()))
 
-    # Tenta hoje e, se não houver edição (ex: ainda não fechou/feriado), tenta até 4 dias anteriores
-    for dias_atras in range(0, 5):
-        data_teste = (agora - timedelta(days=dias_atras)).strftime("%d/%m/%Y")
-        conteudo = baixar_pdf_dje(session, data_teste)
-        if conteudo:
-            pdf_bytes = conteudo
-            data_encontrada = data_teste
-            break
+    # Testa o dia 16/12/2026 com allow_redirects=False para ver se há redirecionamento
+    r_dl = session.get(
+        "https://esaj.tjce.jus.br/cdje/downloadCaderno.do",
+        params={"dtDiario": "16/12/2026", "cdCaderno": "1", "tpDownload": "D"},
+        timeout=30,
+        verify=False,
+        allow_redirects=False,
+    )
 
-    if not pdf_bytes:
-        enviar_telegram(
-            f"DJe/TJCE — Não consegui baixar o Caderno 1 (Administrativo) dos últimos 5 dias "
-            f"a partir de {agora.strftime('%d/%m/%Y')}."
-        )
-        return
-
-    reader = PdfReader(io.BytesIO(pdf_bytes))
-    texto_completo = "\n".join(page.extract_text() or "" for page in reader.pages)
-
-    exoneracoes, aposentadorias = analisar_texto(texto_completo)
-
-    msg = f"DJe/TJCE — {data_encontrada}\n"
-    msg += f"Caderno 1 (Administrativo) | {len(reader.pages)} páginas\n\n"
-    msg += f"• Exonerações de OJ: {len(exoneracoes)}\n"
-    msg += f"• Aposentadorias de OJ: {len(aposentadorias)}\n"
-
-    if exoneracoes:
-        msg += "\nDetalhes (Exonerações):\n" + "\n\n".join(f"- {t}..." for t in exoneracoes[:5])
-    if aposentadorias:
-        msg += "\nDetalhes (Aposentadorias):\n" + "\n\n".join(f"- {t}..." for t in aposentadorias[:5])
+    msg = "Diagnóstico do downloadCaderno.do:\n\n"
+    msg += f"Status download (16/12/2026): {r_dl.status_code}\n"
+    msg += f"Content-Type: {r_dl.headers.get('Content-Type')}\n"
+    msg += f"Location (redirect): {r_dl.headers.get('Location')}\n"
+    msg += f"Texto: {limpar_html(r_dl.text)}\n\n"
+    msg += "Trechos no HTML do index.do:\n"
+    msg += "\n---\n".join(trechos[:3]) if trechos else "(nenhum trecho encontrado)"
 
     enviar_telegram(msg[:3800])
 
